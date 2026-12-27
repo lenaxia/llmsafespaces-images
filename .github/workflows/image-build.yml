@@ -11,8 +11,11 @@ name: Image Factory Build
 # namespace; running here means the package auto-creates on first push and
 # permissions require no cross-repo package-access configuration.
 #
-# The API's dispatcher (imagefactory_dispatcher.go) targets this repo via
-# Helm value imageFactory.ghDispatcher.repo = "llmsafespaces-images".
+# The API's github-runner provider (api/internal/imagefactory/provider/
+# githubrunner) targets this repo via Helm value
+# imageFactory.ghDispatcher.repo (or imageFactory.providers.github-runner.repo)
+# = "llmsafespaces-images". This is the github-runner track only; the
+# codebuild-ecr provider (EKS/ECR path) does not use this workflow.
 #
 # Parameters (all via workflow_dispatch inputs):
 #   build_id        — UUID matching the image_factory_builds.id row
@@ -24,6 +27,13 @@ name: Image Factory Build
 #   architectures   — comma-separated platforms (e.g. "linux/amd64,linux/arm64")
 #   dockerfile      — the fully-rendered Dockerfile string (produced by the
 #                     API's pure RenderDockerfile — one renderer, no divergence)
+#
+# Multi-arch contract (image-factory design §3.11, story S3b): every image
+# is one index holding linux/amd64 AND linux/arm64. The API sends
+# architectures=linux/amd64,linux/arm64 on every dispatch and verifies the
+# pushed index from ghcr before marking a build Ready; an index missing a
+# platform fails the build (class infra). buildx pushes the per-platform
+# manifests first and writes the index tag last.
 #
 # The API issues a single workflow_dispatch per build; the workflow reports
 # one final result (succeeded or failed). Design/0046 #12 assigns retry to
@@ -58,10 +68,10 @@ on:
         required: true
         type: string
       architectures:
-        description: "Comma-separated platforms"
+        description: "Comma-separated platforms (the API always sends both)"
         required: true
         type: string
-        default: "linux/amd64"
+        default: "linux/amd64,linux/arm64"
       dockerfile:
         description: "Fully-rendered Dockerfile (from API's RenderDockerfile)"
         required: true
@@ -81,6 +91,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # arm64 RUN steps on the amd64 runner need emulation. The runner host
+      # registers no arm64 binfmt handler (buildx's builder reports only
+      # linux/amd64{,/v2,/v3}, linux/386 without this step — run
+      # 38974512854); BuildKit's bundled emulators happened to cover for
+      # it, which is not a guarantee. Register QEMU explicitly so the
+      # builder offers linux/arm64; if emulation is ever unavailable the
+      # build fails honestly instead of shipping an amd64-only image (the
+      # API's verify gate rejects one anyway).
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
       - name: Set up buildx
         uses: docker/setup-buildx-action@v4
 
